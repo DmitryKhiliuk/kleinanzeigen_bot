@@ -41,12 +41,27 @@ def _extract_title(card: Tag) -> str:
 
 
 def _extract_price(card: Tag) -> str:
-    for el in card.find_all(["p", "span", "div"]):
+    preferred = card.select_one(
+        "p.text-title3, p.font-strong, "
+        "p.aditem-main--middle--price-shipping--price, strong"
+    )
+    if preferred:
+        text = _clean(preferred.get_text())
+        if text and PRICE_RE.search(text) and len(text) <= 40:
+            return text
+
+    candidates: list[str] = []
+    for el in card.find_all(["p", "span", "strong"]):
+        # Только «листья»: без вложенных таких же тегов с ценой
+        if el.find(["p", "span", "strong"]):
+            continue
         text = _clean(el.get_text())
         if not text or len(text) > 40:
             continue
         if PRICE_RE.search(text):
-            return text
+            candidates.append(text)
+    if candidates:
+        return min(candidates, key=len)
     return ""
 
 
