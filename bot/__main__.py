@@ -5,11 +5,36 @@ import logging
 import sys
 
 from aiogram import Bot
+from aiogram.exceptions import TelegramRetryAfter
 
 from bot.config import load_settings
 from bot.db import Database
 from bot.poller import Poller
 from bot.telegram_app import build_dispatcher
+
+
+async def _send(bot: Bot, user_id: int, text: str, log: logging.Logger) -> None:
+    for attempt in range(4):
+        try:
+            await bot.send_message(
+                user_id,
+                text,
+                disable_web_page_preview=False,
+            )
+            return
+        except TelegramRetryAfter as exc:
+            wait = float(exc.retry_after) + 1.0
+            log.warning(
+                "Flood control for %s, sleep %.0fs (attempt %s)",
+                user_id,
+                wait,
+                attempt + 1,
+            )
+            await asyncio.sleep(wait)
+        except Exception:
+            log.exception("Failed to send Telegram message to %s", user_id)
+            return
+    log.error("Gave up sending Telegram message to %s", user_id)
 
 
 def setup_logging() -> None:
@@ -30,14 +55,10 @@ async def main() -> None:
     bot = Bot(token=settings.bot_token)
 
     async def notify(text: str) -> None:
-        try:
-            await bot.send_message(
-                settings.allowed_user_id,
-                text,
-                disable_web_page_preview=False,
-            )
-        except Exception:
-            log.exception("Failed to send Telegram message")
+        for index, user_id in enumerate(settings.allowed_user_ids):
+            await _send(bot, user_id, text, log)
+            if index < len(settings.allowed_user_ids) - 1:
+                await asyncio.sleep(settings.message_pause_sec)
 
     poller = Poller(db, settings, notify)
     dp = build_dispatcher(settings, db, poller)

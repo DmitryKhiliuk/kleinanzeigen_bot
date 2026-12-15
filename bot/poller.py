@@ -9,10 +9,46 @@ from dataclasses import dataclass
 from bot.config import Settings
 from bot.db import Ad, Database, Search
 from bot.fetcher import FetchError, Fetcher
-from bot.parser import looks_like_blocked_page, parse_listings
-from bot.urls import with_page
+from bot.parser import category_from_ad_url, looks_like_blocked_page, parse_listings
+from bot.urls import extract_category_id, with_page
 
 logger = logging.getLogger(__name__)
+
+
+TELEGRAM_TEXT_LIMIT = 4000
+
+
+def _format_ad(ad: Ad) -> str:
+    lines = [ad.title]
+    if ad.price:
+        lines.append(ad.price)
+    if ad.location:
+        lines.append(ad.location)
+    lines.append(ad.url)
+    return "\n".join(lines)
+
+
+def _pack_ads(ads: list[Ad], per_message: int) -> list[str]:
+    """Пачки по per_message объявлений. Слишком длинную пачку режем по лимиту Telegram."""
+    messages: list[str] = []
+    step = max(1, per_message)
+    for start in range(0, len(ads), step):
+        group = ads[start : start + step]
+        buf: list[str] = []
+        size = 0
+        for ad in group:
+            block = _format_ad(ad)
+            extra = len(block) + (2 if buf else 0)
+            if buf and size + extra > TELEGRAM_TEXT_LIMIT:
+                messages.append("\n\n".join(buf))
+                buf = [block]
+                size = len(block)
+            else:
+                buf.append(block)
+                size += extra
+        if buf:
+            messages.append("\n\n".join(buf))
+    return messages
 
 NotifyFn = Callable[[str], Awaitable[None]]
 
@@ -24,6 +60,7 @@ class PollOutcome:
     baseline: bool
     error: str | None = None
     recovered: bool = False
+    anchor: Ad | None = None
 
 
 class Poller:
@@ -78,14 +115,13 @@ class Poller:
                 outcome = await self._check_search(search, baseline=True)
                 if outcome.error:
                     await self.notify(
-                        f"Не удалось сделать базовую загрузку для поиска #{search.id}:\n"
-                        f"{outcome.error}\nПовторю позже."
+                        f"Не удалось взять точку отсчёта:\n{outcome.error}\nПовторю позже."
                     )
-                else:
-                    count = await self.db.count_seen(search.id)
+                elif outcome.anchor:
                     await self.notify(
-                        f"Слежу за поиском #{search.id}.\n"
-                        f"В базе {count} объявлений (без уведомлений)."
+                        "Точка отсчёта — самое новое объявление на странице.\n"
+                        "Дальше пришлю только то, что появится новее.\n\n"
+                        + _format_ad(outcome.anchor)
                     )
             except Exception:
                 logger.exception("Baseline failed for search %s", search_id)
@@ -112,6 +148,10 @@ class Poller:
             pass
 
     async def _poll_all(self) -> None:
+        removed = await self.db.purge_old_ads(days=3)
+        if removed:
+            logger.info("Purged %s ads older than 3 days", removed)
+
         searches = await self.db.list_active_searches()
         if not searches:
             return
@@ -145,26 +185,22 @@ class Poller:
             await self.notify("Проверка снова работает.")
 
         if outcome.baseline:
-            count = await self.db.count_seen(outcome.search_id)
-            await self.notify(
-                f"Слежу за поиском #{outcome.search_id}.\n"
-                f"В базе {count} объявлений (без уведомлений)."
-            )
+            if outcome.anchor:
+                await self.notify(
+                    "Точка отсчёта — самое новое объявление на странице.\n"
+                    "Дальше пришлю только то, что появится новее.\n\n"
+                    + _format_ad(outcome.anchor)
+                )
             return
 
         if not outcome.new_ads:
             return
 
-        # От более старых к более новым: на странице сначала новые,
-        # значит реверсируем накопленный список (он шёл от новых к старым).
-        for ad in reversed(outcome.new_ads):
-            lines = [ad.title]
-            if ad.price:
-                lines.append(ad.price)
-            if ad.location:
-                lines.append(ad.location)
-            lines.append(ad.url)
-            await self.notify("\n".join(lines))
+        # collected идёт от новых к старым. В чат — все, от более старых к более новым.
+        ordered = list(reversed(outcome.new_ads))
+        for text in _pack_ads(ordered, self.settings.max_notify_per_poll):
+            await self.notify(text)
+            await asyncio.sleep(self.settings.message_pause_sec)
 
     async def _check_search(
         self,
@@ -175,7 +211,7 @@ class Poller:
         known = await self.db.known_ad_ids(search.id)
         collected: list[Ad] = []
         recovered = False
-        # Базовая загрузка — только первая страница; дальше пагинация для новых.
+        # Первый заход: только самое новое объявление на первой странице.
         max_pages = 1 if baseline else self.settings.max_pages
 
         for page in range(1, max_pages + 1):
@@ -191,9 +227,30 @@ class Poller:
                     error=str(exc),
                 )
 
-            ads = parse_listings(result.text)
-            if looks_like_blocked_page(result.text, len(ads)):
+            category_id = extract_category_id(search.url)
+            raw_ads = parse_listings(result.text)
+            if category_id:
+                ads = [
+                    ad
+                    for ad in raw_ads
+                    if (cat := category_from_ad_url(ad.url)) is None or cat == category_id
+                ]
+            else:
+                ads = raw_ads
+            if looks_like_blocked_page(result.text, len(raw_ads)):
                 msg = "Пустая или заблокированная страница поиска"
+                await self._on_block(search, msg)
+                return PollOutcome(
+                    search_id=search.id,
+                    new_ads=[],
+                    baseline=baseline,
+                    error=msg,
+                )
+            if raw_ads and not ads and category_id:
+                msg = (
+                    f"На странице {len(raw_ads)} объявлений, "
+                    f"но ни одного из категории c{category_id} — битая ссылка/пагинация"
+                )
                 await self._on_block(search, msg)
                 return PollOutcome(
                     search_id=search.id,
@@ -208,6 +265,10 @@ class Poller:
                 self._backoff_until = 0.0
 
             if not ads:
+                break
+
+            if baseline:
+                collected = [ads[0]]
                 break
 
             page_all_new = True
@@ -237,12 +298,22 @@ class Poller:
             await self.db.clear_error(search.id)
 
         if baseline:
+            if not collected:
+                msg = "На первой странице нет объявлений для точки отсчёта"
+                await self.db.mark_checked(search.id, error=msg)
+                return PollOutcome(
+                    search_id=search.id,
+                    new_ads=[],
+                    baseline=True,
+                    error=msg,
+                )
             await self.db.mark_baseline_done(search.id)
             return PollOutcome(
                 search_id=search.id,
                 new_ads=[],
                 baseline=True,
                 recovered=recovered,
+                anchor=collected[0],
             )
 
         return PollOutcome(

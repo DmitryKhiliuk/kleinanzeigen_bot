@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -96,6 +96,57 @@ class Database:
             last_error=row["last_error"],
             created_at=row["created_at"],
         )
+
+    async def wipe(self) -> None:
+        await self.conn.execute("DELETE FROM seen_ads")
+        await self.conn.execute("DELETE FROM searches")
+        await self.conn.commit()
+
+    async def replace_search(self, url: str) -> Search:
+        """Одна ссылка: новая полностью заменяет предыдущую и её объявления."""
+        await self.conn.execute("DELETE FROM searches")
+        now = _utc_now()
+        cursor = await self.conn.execute(
+            """
+            INSERT INTO searches (url, enabled, baseline_done, created_at)
+            VALUES (?, 1, 0, ?)
+            """,
+            (url, now),
+        )
+        await self.conn.commit()
+        search = await self.get_search(cursor.lastrowid)
+        assert search is not None
+        return search
+
+    async def get_current_search(self) -> Search | None:
+        searches = await self.list_searches()
+        return searches[-1] if searches else None
+
+    async def purge_old_ads(self, days: int = 3) -> int:
+        """Удаляет объявления старше days суток. Самое свежее по поиску остаётся точкой отсчёта."""
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=days)
+        ).replace(microsecond=0).isoformat()
+        cursor = await self.conn.execute(
+            """
+            DELETE FROM seen_ads
+            WHERE first_seen_at < ?
+              AND (search_id, ad_id) NOT IN (
+                  SELECT search_id, ad_id FROM (
+                      SELECT search_id, ad_id,
+                             ROW_NUMBER() OVER (
+                                 PARTITION BY search_id
+                                 ORDER BY first_seen_at DESC, ad_id DESC
+                             ) AS rn
+                      FROM seen_ads
+                  )
+                  WHERE rn = 1
+              )
+            """,
+            (cutoff,),
+        )
+        await self.conn.commit()
+        return cursor.rowcount
 
     async def add_search(self, url: str) -> tuple[Search, bool]:
         """Возвращает (search, created)."""

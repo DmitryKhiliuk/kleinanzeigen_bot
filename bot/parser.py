@@ -20,13 +20,17 @@ def _clean(text: str | None) -> str:
 def _is_top_card(card: Tag) -> bool:
     if card.select_one(".aditem-image--badges--badge-topad"):
         return True
-    for badge in card.select(".bg-accent, [class*='badge'], [class*='Badge']"):
+    # Плашка TOP рисуется SVG-уголком на карточке, не текстом.
+    # «TOP» в заголовке («TOP Zustand») само по себе не признак.
+    parent = card.parent if isinstance(card.parent, Tag) else None
+    if parent is not None and parent.name == "li":
+        for svg in parent.find_all("svg", recursive=False):
+            for path in svg.find_all("path"):
+                if (path.get("fill") or "").lower() == "#5a33ae":
+                    return True
+    for badge in card.select(".bg-accent"):
         if _clean(badge.get_text()).upper() == "TOP":
             return True
-    # Текстовый признак платного размещения
-    card_text = _clean(card.get_text(" ", strip=True))
-    if re.search(r"\bTOP\b", card_text) and "Highlight" in card_text:
-        return True
     return False
 
 
@@ -91,7 +95,15 @@ def _extract_location(card: Tag) -> str:
     return ""
 
 
-def parse_listings(html: str) -> list[Ad]:
+def category_from_ad_url(url: str) -> str | None:
+    # .../s-anzeige/title/123456-216-4516 → категория 216
+    match = re.search(r"/(\d+)-(\d+)-(\d+)/?$", url)
+    if match:
+        return match.group(2)
+    return None
+
+
+def parse_listings(html: str, *, category_id: str | None = None) -> list[Ad]:
     soup = BeautifulSoup(html, "lxml")
     ads: list[Ad] = []
     seen: set[str] = set()
@@ -110,6 +122,12 @@ def parse_listings(html: str) -> list[Ad]:
         if not href:
             continue
 
+        full_url = urljoin(BASE_URL, href)
+        if category_id:
+            ad_cat = category_from_ad_url(full_url)
+            if ad_cat is not None and ad_cat != category_id:
+                continue
+
         seen.add(ad_id)
         ads.append(
             Ad(
@@ -117,7 +135,7 @@ def parse_listings(html: str) -> list[Ad]:
                 title=_extract_title(card) or f"Объявление {ad_id}",
                 price=_extract_price(card),
                 location=_extract_location(card),
-                url=urljoin(BASE_URL, href),
+                url=full_url,
             )
         )
 

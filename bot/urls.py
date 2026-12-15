@@ -6,6 +6,8 @@ from urllib.parse import urlparse, urlunparse
 ALLOWED_HOSTS = {"www.kleinanzeigen.de", "kleinanzeigen.de"}
 SEITE_RE = re.compile(r"/seite:(\d+)", re.IGNORECASE)
 SORTIERUNG_RE = re.compile(r"/sortierung:([^/]+)", re.IGNORECASE)
+# Категория + фильтры в path: /c216, /c216l1234, /c216+autos.marke_s:bmw
+CATEGORY_RE = re.compile(r"(/c\d+(?:l\d+)?(?:\+[^/]*)?/?)$", re.IGNORECASE)
 REQUIRED_SORT = "neuste"
 
 
@@ -40,8 +42,8 @@ def normalize_search_url(raw: str) -> str:
                 "Откройте поиск, выберите эту сортировку и пришлите ссылку снова."
             )
     else:
-        # Вставляем сортировку перед категорией /cNNN или в конец пути.
-        category = re.search(r"(/c\d+(?:l\d+)?/?)$", path, re.IGNORECASE)
+        # Вставляем сортировку перед /cNNN(+фильтры) или в конец пути.
+        category = CATEGORY_RE.search(path)
         insert = f"/sortierung:{REQUIRED_SORT}"
         if category:
             path = path[: category.start()] + insert + category.group(1)
@@ -58,6 +60,13 @@ def normalize_search_url(raw: str) -> str:
     return normalized
 
 
+def extract_category_id(url: str) -> str | None:
+    """Достаёт id категории из path (.../c216+... или .../c216)."""
+    path = urlparse(url).path or ""
+    match = re.search(r"/c(\d+)", path, re.IGNORECASE)
+    return match.group(1) if match else None
+
+
 def with_page(url: str, page: int) -> str:
     if page < 1:
         raise ValueError("page must be >= 1")
@@ -68,9 +77,10 @@ def with_page(url: str, page: int) -> str:
     if page == 1:
         new_path = path
     else:
-        category = re.search(r"(/c\d+(?:l\d+)?/?)$", path, re.IGNORECASE)
+        category = CATEGORY_RE.search(path)
         insert = f"/seite:{page}"
         if category:
+            # Как на сайте: .../sortierung:neuste/seite:2/c216+autos.marke_s:bmw
             new_path = path[: category.start()] + insert + category.group(1)
         else:
             new_path = path.rstrip("/") + insert
